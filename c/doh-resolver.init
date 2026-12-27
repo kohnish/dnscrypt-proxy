@@ -1,0 +1,8 @@
+#!/sbin/openrc-run
+name="doh-resolver"
+description="DNS-over-HTTPS forwarding resolver"
+command="/usr/bin/doh-resolver"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/doh-resolver.log"
+error_log="/var/log/doh-resolver.log"
