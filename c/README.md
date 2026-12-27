@@ -1,6 +1,6 @@
 # C DoH resolver
 
-`c/resolver.c` is a minimal DNS-over-HTTPS forwarder. It listens for UDP and TCP DNS queries and forwards them to configured DoH endpoints with libcurl. It does not perform ordinary port-53 DNS lookups for upstream hostnames: every upstream entry must contain a cached IP address.
+`c/resolver.c` is a minimal DNS-over-HTTPS forwarder. It listens for UDP and TCP DNS queries and forwards them to configured DoH endpoints with libcurl. Each query is sent to all configured servers at once; the first valid response wins and the rest are cancelled, and SERVFAIL is returned when every upstream fails. It does not perform ordinary port-53 DNS lookups for upstream hostnames: every upstream entry must contain a cached IP address.
 
 ## Build
 

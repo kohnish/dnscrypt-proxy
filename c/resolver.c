@@ -1,9 +1,10 @@
 /* doh-resolver: minimal DNS-over-HTTPS forwarding resolver.
  *
  * Listens for DNS queries on UDP and TCP (default port 53) and forwards
- * them verbatim to DoH endpoints using libcurl multi. Responses are
- * relayed as-is; when every upstream fails, SERVFAIL is returned so
- * clients never hang.
+ * them verbatim to DoH endpoints using libcurl multi. Every query is
+ * sent to all configured servers at once; the first valid response
+ * wins and the rest are cancelled. Responses are relayed as-is; when
+ * every upstream fails, SERVFAIL is returned so clients never hang.
  *
  * Usage: doh-resolver [port] [bind-address]
  *   defaults: port 53, bind 0.0.0.0 (argv overrides the config file)
@@ -60,20 +61,27 @@ static const char *default_servers[] = {
 
 struct conn;
 
-struct request {
+struct request;
+
+struct attempt {
     CURL *easy;
     struct curl_slist *headers;
-    int is_tcp;
+    struct curl_slist *resolve;
+    unsigned char *resp;
+    size_t rlen, rcap;
     int server;
-    int fresh;
+    struct request *owner;
+};
+
+struct request {
+    int is_tcp;
     struct sockaddr_storage addr;
     socklen_t addrlen;
     struct conn *conn;
     unsigned char *query;
     size_t qlen;
-    unsigned char *resp;
-    size_t rlen, rcap;
-    struct curl_slist *resolve;
+    struct attempt *attempts; /* array of nservers, one per upstream */
+    int pending;              /* attempts still running */
     char *key;
     struct request *next;
 };
@@ -207,20 +215,20 @@ static void parse_config(void)
 
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *ud)
 {
-    struct request *r = ud;
+    struct attempt *a = ud;
     size_t n = size * nmemb;
 
-    if (r->rlen + n > r->rcap) {
-        size_t ncap = (r->rlen + n) * 2;
-        unsigned char *p = realloc(r->resp, ncap);
+    if (a->rlen + n > a->rcap) {
+        size_t ncap = (a->rlen + n) * 2;
+        unsigned char *p = realloc(a->resp, ncap);
 
         if (!p)
             return 0;
-        r->resp = p;
-        r->rcap = ncap;
+        a->resp = p;
+        a->rcap = ncap;
     }
-    memcpy(r->resp + r->rlen, ptr, n);
-    r->rlen += n;
+    memcpy(a->resp + a->rlen, ptr, n);
+    a->rlen += n;
     return n;
 }
 
@@ -266,25 +274,61 @@ static void release_easy(CURL *easy)
         curl_easy_cleanup(easy);
 }
 
-static void submit_request(struct request *r)
+static void cleanup_request(struct request *r)
 {
-    r->easy = acquire_easy();
-    r->headers = curl_slist_append(NULL, "Content-Type: application/dns-message");
-    curl_easy_setopt(r->easy, CURLOPT_URL, servers[r->server]);
-    curl_easy_setopt(r->easy, CURLOPT_POST, 1L);
-    curl_easy_setopt(r->easy, CURLOPT_POSTFIELDS, r->query);
-    curl_easy_setopt(r->easy, CURLOPT_POSTFIELDSIZE, (long)r->qlen);
-    curl_easy_setopt(r->easy, CURLOPT_HTTPHEADER, r->headers);
-    curl_easy_setopt(r->easy, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(r->easy, CURLOPT_WRITEDATA, r);
-    curl_easy_setopt(r->easy, CURLOPT_TIMEOUT_MS, 5000L);
-    curl_easy_setopt(r->easy, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
-    curl_easy_setopt(r->easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(r->easy, CURLOPT_PIPEWAIT, 1L);
-    curl_easy_setopt(r->easy, CURLOPT_FRESH_CONNECT, r->fresh ? 1L : 0L);
-    curl_easy_setopt(r->easy, CURLOPT_PRIVATE, r);
-    if (server_ips[r->server]) {
-        const char *url = servers[r->server];
+    struct request **pp = &requests;
+    int i;
+
+    while (*pp && *pp != r)
+        pp = &(*pp)->next;
+    if (*pp)
+        *pp = r->next;
+    for (i = 0; i < nservers; i++) {
+        struct attempt *a = &r->attempts[i];
+
+        if (a->easy) {
+            curl_multi_remove_handle(multi, a->easy);
+            release_easy(a->easy);
+        }
+        if (a->headers)
+            curl_slist_free_all(a->headers);
+        if (a->resolve)
+            curl_slist_free_all(a->resolve);
+        free(a->resp);
+    }
+    free(r->attempts);
+    free(r->query);
+    free(r->key);
+    free(r);
+}
+
+static int submit_attempt(struct request *r, int i)
+{
+    struct attempt *a = &r->attempts[i];
+
+    a->owner = r;
+    a->server = i;
+    a->rcap = 4096;
+    a->resp = malloc(a->rcap);
+    if (!a->resp)
+        return 0;
+    a->easy = acquire_easy();
+    if (!a->easy)
+        return 0;
+    a->headers = curl_slist_append(NULL, "Content-Type: application/dns-message");
+    curl_easy_setopt(a->easy, CURLOPT_URL, servers[i]);
+    curl_easy_setopt(a->easy, CURLOPT_POST, 1L);
+    curl_easy_setopt(a->easy, CURLOPT_POSTFIELDS, r->query);
+    curl_easy_setopt(a->easy, CURLOPT_POSTFIELDSIZE, (long)r->qlen);
+    curl_easy_setopt(a->easy, CURLOPT_HTTPHEADER, a->headers);
+    curl_easy_setopt(a->easy, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(a->easy, CURLOPT_WRITEDATA, a);
+    curl_easy_setopt(a->easy, CURLOPT_TIMEOUT_MS, 5000L);
+    curl_easy_setopt(a->easy, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+    curl_easy_setopt(a->easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(a->easy, CURLOPT_PRIVATE, a);
+    if (server_ips[i]) {
+        const char *url = servers[i];
         const char *host = strstr(url, "://");
         const char *slash;
         char hbuf[256], rbuf[512];
@@ -297,12 +341,16 @@ static void submit_request(struct request *r)
             hostlen = sizeof hbuf - 1;
         memcpy(hbuf, host, hostlen);
         hbuf[hostlen] = 0;
-        snprintf(rbuf, sizeof rbuf, "%s:443:%s", hbuf,
-                 server_ips[r->server]);
-        r->resolve = curl_slist_append(NULL, rbuf);
-        curl_easy_setopt(r->easy, CURLOPT_RESOLVE, r->resolve);
+        snprintf(rbuf, sizeof rbuf, "%s:443:%s", hbuf, server_ips[i]);
+        a->resolve = curl_slist_append(NULL, rbuf);
+        curl_easy_setopt(a->easy, CURLOPT_RESOLVE, a->resolve);
     }
-    curl_multi_add_handle(multi, r->easy);
+    if (curl_multi_add_handle(multi, a->easy) != CURLM_OK) {
+        release_easy(a->easy);
+        a->easy = NULL;
+        return 0;
+    }
+    return 1;
 }
 
 static struct request *new_request(int is_tcp, const unsigned char *q,
@@ -310,6 +358,7 @@ static struct request *new_request(int is_tcp, const unsigned char *q,
                                    socklen_t alen, struct conn *c, const char *key)
 {
     struct request *r = calloc(1, sizeof *r);
+    int i;
 
     if (!r)
         return NULL;
@@ -317,12 +366,9 @@ static struct request *new_request(int is_tcp, const unsigned char *q,
     r->conn = c;
     r->key = key ? strdup(key) : NULL;
     r->query = malloc(qlen);
-    r->rcap = 4096;
-    r->resp = malloc(r->rcap);
-    if (!r->query || !r->resp) {
+    if (!r->query || (key && !r->key)) {
         free(r->key);
         free(r->query);
-        free(r->resp);
         free(r);
         return NULL;
     }
@@ -332,33 +378,22 @@ static struct request *new_request(int is_tcp, const unsigned char *q,
         memcpy(&r->addr, addr, alen);
         r->addrlen = alen;
     }
+    r->attempts = calloc(nservers, sizeof *r->attempts);
+    if (!r->attempts) {
+        free(r->key);
+        free(r->query);
+        free(r);
+        return NULL;
+    }
     r->next = requests;
     requests = r;
-    submit_request(r);
-    return r;
-}
-
-static void cleanup_request(struct request *r)
-{
-    struct request **pp = &requests;
-
-    while (*pp && *pp != r)
-        pp = &(*pp)->next;
-    if (*pp)
-        *pp = r->next;
-    if (r->easy) {
-        curl_multi_remove_handle(multi, r->easy);
-        release_easy(r->easy);
-        r->easy = NULL;
+    for (i = 0; i < nservers; i++)
+        r->pending += submit_attempt(r, i);
+    if (!r->pending) {
+        cleanup_request(r);
+        return NULL;
     }
-    if (r->headers)
-        curl_slist_free_all(r->headers);
-    if (r->resolve)
-        curl_slist_free_all(r->resolve);
-    free(r->key);
-    free(r->query);
-    free(r->resp);
-    free(r);
+    return r;
 }
 
 static size_t make_servfail(unsigned char *out, const unsigned char *q, size_t qlen)
@@ -552,96 +587,137 @@ static void conn_consume(struct conn *c)
 
 static void conn_parse(struct conn *c);
 
-static void reset_upstream(struct request *r)
+static void release_conn(struct request *r)
 {
-    if (r->easy) {
-        curl_multi_remove_handle(multi, r->easy);
-        release_easy(r->easy);
-        r->easy = NULL;
-    }
-    if (r->headers) {
-        curl_slist_free_all(r->headers);
-        r->headers = NULL;
-    }
-    if (r->resolve) {
-        curl_slist_free_all(r->resolve);
-        r->resolve = NULL;
-    }
-    r->rlen = 0;
-}
+    struct conn *c;
 
-static void finish_request(struct request *r, int ok, CURLcode result)
-{
-    if (!ok && !r->fresh &&
-        (result == CURLE_HTTP2 || result == CURLE_HTTP2_STREAM)) {
-        r->fresh = 1;
-        reset_upstream(r);
-        submit_request(r);
+    if (!r->is_tcp)
         return;
-    }
-    if (!ok && r->server + 1 < nservers) {
-        r->server++;
-        r->fresh = 1;
-        reset_upstream(r);
-        submit_request(r);
-        return;
-    }
-    if (ok) {
-        if (r->is_tcp)
-            send_tcp(r->conn, r->resp, r->rlen);
-        else
-            sendto(udp_fd, r->resp, r->rlen, 0,
-                   (struct sockaddr *)&r->addr, r->addrlen);
+    c = r->conn;
+    c->busy = 0;
+    c->req = NULL;
+    if (c->used) {
+        conn_consume(c);
+        conn_parse(c);
     } else {
-        unsigned char sf[MAX_DNS];
-        size_t sfl = make_servfail(sf, r->query, r->qlen);
-
-        if (sfl) {
-            if (r->is_tcp)
-                send_tcp(r->conn, sf, sfl);
-            else
-                sendto(udp_fd, sf, sfl, 0,
-                       (struct sockaddr *)&r->addr, r->addrlen);
-        }
+        free(c->inbuf);
+        free(c);
     }
-    if (ok && r->key)
-        cache_store(r->key, r->resp, r->rlen);
-    if (r->is_tcp) {
-        struct conn *c = r->conn;
-
-        c->busy = 0;
-        c->req = NULL;
-        if (c->used) {
-            conn_consume(c);
-            conn_parse(c);
-        } else {
-            free(c->inbuf);
-            free(c);
-        }
-    }
-    cleanup_request(r);
 }
+
+static void send_servfail(struct request *r)
+{
+    unsigned char sf[MAX_DNS];
+    size_t sfl = make_servfail(sf, r->query, r->qlen);
+
+    if (!sfl)
+        return;
+    if (r->is_tcp)
+        send_tcp(r->conn, sf, sfl);
+    else
+        sendto(udp_fd, sf, sfl, 0, (struct sockaddr *)&r->addr, r->addrlen);
+}
+
+struct completion {
+    struct attempt *a;
+    int ok;
+};
 
 static void read_completions(void)
 {
-    int left;
+    struct completion *evs = NULL;
+    size_t nev = 0, ecap = 0, i;
+    int left, j;
     CURLMsg *msg;
+    struct request *r, *next;
 
+    /* Drain every queued message before releasing any handle: a handle
+     * is only released once no queued message can reference it anymore,
+     * which keeps the CURLINFO_PRIVATE lookups safe. */
     while ((msg = curl_multi_info_read(multi, &left))) {
-        struct request *r = NULL;
+        struct attempt *a = NULL;
         long code = 0;
         int ok;
 
         if (msg->msg != CURLMSG_DONE)
             continue;
-        curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &r);
+        curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &a);
+        if (!a)
+            continue;
         curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &code);
-        ok = (msg->data.result == CURLE_OK && code == 200 && r->rlen > 0);
+        ok = (msg->data.result == CURLE_OK && code == 200 && a->rlen > 0);
         if (!ok)
             fprintf(stderr, "upstream %s failed: %s (http %ld)\n",
-                    servers[r->server], curl_easy_strerror(msg->data.result),
+                    servers[a->server], curl_easy_strerror(msg->data.result),
                     code);
-        finish_request(r, ok, msg->data.result);
+        if (nev == ecap) {
+            size_t ncap = ecap ? ecap * 2 : 16;
+            struct completion *p = realloc(evs, ncap * sizeof *p);
+
+            if (!p) {
+                /* Out of memory: finalize this attempt as a failure on
+                 * the spot. Its own message is already consumed, so
+                 * releasing the handle is safe. */
+                curl_multi_remove_handle(multi, a->easy);
+                release_easy(a->easy);
+                a->easy = NULL;
+                if (!--a->owner->pending) {
+                    send_servfail(a->owner);
+                    release_conn(a->owner);
+                }
+                continue;
+            }
+            evs = p;
+            ecap = ncap;
+        }
+        evs[nev].a = a;
+        evs[nev].ok = ok;
+        nev++;
+    }
+
+    for (i = 0; i < nev; i++) {
+        struct attempt *a = evs[i].a;
+        struct request *req = a->owner;
+
+        if (!a->easy)
+            continue; /* cancelled when a sibling attempt won */
+        curl_multi_remove_handle(multi, a->easy);
+        release_easy(a->easy);
+        a->easy = NULL;
+        req->pending--;
+        if (evs[i].ok) {
+            /* First valid response wins; cancel the other attempts. */
+            if (req->is_tcp)
+                send_tcp(req->conn, a->resp, a->rlen);
+            else
+                sendto(udp_fd, a->resp, a->rlen, 0,
+                       (struct sockaddr *)&req->addr, req->addrlen);
+            if (req->key)
+                cache_store(req->key, a->resp, a->rlen);
+            for (j = 0; j < nservers; j++) {
+                struct attempt *b = &req->attempts[j];
+
+                if (b->easy) {
+                    curl_multi_remove_handle(multi, b->easy);
+                    release_easy(b->easy);
+                    b->easy = NULL;
+                }
+            }
+            req->pending = 0;
+            release_conn(req);
+        } else if (!req->pending) {
+            /* Every upstream failed. */
+            send_servfail(req);
+            release_conn(req);
+        }
+    }
+    free(evs);
+
+    /* Reap requests whose attempts are all done. */
+    for (r = requests; r; r = next) {
+        next = r->next;
+        if (!r->pending)
+            cleanup_request(r);
     }
 }
 
