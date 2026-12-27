@@ -6,13 +6,16 @@
  * clients never hang.
  *
  * Usage: doh-resolver [port] [bind-address]
- *   defaults: port 53, bind 0.0.0.0
+ *   defaults: port 53, bind 0.0.0.0 (argv overrides the config file)
  *
- * Upstreams, in order of precedence:
- *   1. /etc/doh-resolver/servers (one URL per line), explicit override
- *   2. server_names from /etc/dnscrypt-proxy/dnscrypt-proxy.toml, mapped
- *      to DoH URLs through /var/cache/dnscrypt-proxy/public-resolvers.md
- *   3. compiled-in defaults below
+ * All configuration lives in one INI file: /etc/doh-resolver/doh-resolver.ini
+ *   listen  = host:port
+ *   servers = comma-separated "ip|name" pairs (required); ip is the cached
+ *             server address, name is the TLS SNI hostname. Optional third
+ *             field "ip|name|path" overrides the DoH path (default
+ *             /dns-query). Entries without an IP are ignored, so the process
+ *             never performs normal DNS lookups. If the ini is missing or
+ *             has no servers, built-in defaults are used.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -25,28 +28,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_DNS 65535
 #define MAX_CONN 32
+#define MAX_EASY (MAX_CONN * 2)
 #define MAX_SERVERS 16
-#define SERVERS_FILE "/etc/doh-resolver/servers"
-#define TOML_FILE "/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
-#define RESOLVERS_CACHE "/var/cache/dnscrypt-proxy/public-resolvers.md"
-
-static const char *builtin_servers[] = {
-    "https://1.1.1.1/dns-query",
-    "https://dns.google/dns-query",
-    "https://dns.quad9.net/dns-query",
-};
+#define CONFIG_FILE "/etc/doh-resolver/doh-resolver.ini"
+#define NEGATIVE_CACHE_TTL 60
 
 static char *servers[MAX_SERVERS];
+static char *server_ips[MAX_SERVERS];
 static int nservers;
 static CURLM *multi;
+static CURL *easy_pool[MAX_EASY];
+static int easy_pool_n;
 static int udp_fd = -1, listen_fd = -1;
 static volatile sig_atomic_t stop;
+
+static char config_listen[64];
+
+static const char *default_servers[] = {
+    "185.43.135.1|odvr.nic.cz",
+    "193.17.47.1|odvr.nic.cz",
+    "91.239.100.100|anycast.uncensoreddns.org",
+};
 
 struct conn;
 
@@ -55,6 +65,7 @@ struct request {
     struct curl_slist *headers;
     int is_tcp;
     int server;
+    int fresh;
     struct sockaddr_storage addr;
     socklen_t addrlen;
     struct conn *conn;
@@ -62,6 +73,8 @@ struct request {
     size_t qlen;
     unsigned char *resp;
     size_t rlen, rcap;
+    struct curl_slist *resolve;
+    char *key;
     struct request *next;
 };
 
@@ -77,270 +90,117 @@ struct conn {
 static struct conn *conns[MAX_CONN];
 static struct request *requests;
 
+struct cache_ent {
+    char *key;
+    unsigned char *resp;
+    size_t len;
+    time_t expires; /* zero for positive, process-lifetime entries */
+    struct cache_ent *next;
+};
+static struct cache_ent *cache_head;
+static unsigned long cache_hits;
+
 static void on_signal(int sig)
 {
     (void)sig;
     stop = 1;
 }
 
-/* ---------- upstream list ---------- */
+/* ---------- config ---------- */
 
-static void add_server(const char *url)
+static void add_server_full(const char *url, const char *ip)
 {
     int i;
 
     if (nservers >= MAX_SERVERS)
         return;
-    for (i = 0; i < nservers; i++)
-        if (!strcmp(servers[i], url))
+    for (i = 0; i < nservers; i++) {
+        if (strcmp(servers[i], url))
+            continue;
+        if (!server_ips[i] && !ip)
             return;
-    servers[nservers++] = strdup(url);
+        if (server_ips[i] && ip && !strcmp(server_ips[i], ip))
+            return;
+    }
+    servers[nservers] = strdup(url);
+    server_ips[nservers] = ip ? strdup(ip) : NULL;
+    nservers++;
 }
 
-static char *read_file(const char *path, size_t *len)
+static void add_server_entry(const char *entry)
 {
-    FILE *f = fopen(path, "r");
-    char *buf;
-    long sz;
+    char tmp[1024];
+    char *sep, *ip, *name, *path;
+    char url[1024];
+
+    snprintf(tmp, sizeof tmp, "%s", entry);
+    sep = strchr(tmp, '|');
+    if (!sep) {
+        fprintf(stderr, "ignoring '%s' (no cached IP)\n", entry);
+        return;
+    }
+    *sep = 0;
+    ip = tmp;
+    name = sep + 1;
+    path = strchr(name, '|');
+    if (path) {
+        *path = 0;
+        path++;
+    }
+    if (path)
+        snprintf(url, sizeof url, "https://%.200s%.700s", name, path);
+    else
+        snprintf(url, sizeof url, "https://%.200s/dns-query", name);
+    add_server_full(url, ip);
+}
+
+static char *trim(char *s)
+{
+    char *e;
+
+    while (*s == ' ' || *s == '\t')
+        s++;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' ||
+                     e[-1] == '\r'))
+        *--e = 0;
+    return s;
+}
+
+/* Minimal INI parser: key = value lines; sections and comments ignored. */
+static void parse_config(void)
+{
+    FILE *f = fopen(CONFIG_FILE, "r");
+    char line[1024];
 
     if (!f)
-        return NULL;
-    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 ||
-        fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    buf = malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
-        fclose(f);
-        return NULL;
-    }
-    buf[sz] = 0;
-    *len = (size_t)sz;
-    fclose(f);
-    return buf;
-}
-
-static int b64val(unsigned char c)
-{
-    if (c >= 'A' && c <= 'Z')
-        return c - 'A';
-    if (c >= 'a' && c <= 'z')
-        return c - 'a' + 26;
-    if (c >= '0' && c <= '9')
-        return c - '0' + 52;
-    if (c == '-' || c == '+')
-        return 62;
-    if (c == '_' || c == '/')
-        return 63;
-    return -1;
-}
-
-static size_t b64decode(const char *in, unsigned char *out, size_t cap)
-{
-    size_t o = 0;
-    uint32_t val = 0;
-    int valb = -8;
-
-    for (; *in && *in != '='; in++) {
-        int v = b64val((unsigned char)*in);
-
-        if (v < 0)
-            break;
-        val = (val << 6) + (uint32_t)v;
-        valb += 6;
-        if (valb >= 0) {
-            if (o < cap)
-                out[o++] = (unsigned char)((val >> valb) & 0xFF);
-            valb -= 8;
-        }
-    }
-    return o;
-}
-
-static int hostname_char(unsigned char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '.' || c == '-';
-}
-
-/* Extract a DoH URL from a decoded sdns stamp, or NULL for other types.
- * DoH stamps carry a length-prefixed hostname immediately followed by a
- * length-prefixed "/dns-query" path; DNSCrypt stamps contain neither. */
-static char *doh_url_from_stamp(const unsigned char *d, size_t n)
-{
-    static const char suffix[] = "/dns-query";
-    size_t i;
-
-    for (i = 0; i + sizeof suffix - 1 <= n; i++) {
-        size_t start, hostlen, off;
-        char *url;
-
-        if (memcmp(d + i, suffix, sizeof suffix - 1) != 0)
-            continue;
-        if (i == 0 || d[i - 1] != sizeof suffix - 1)
-            continue; /* path length prefix */
-        start = i - 1;
-        while (start > 0 && hostname_char(d[start - 1]))
-            start--;
-        hostlen = i - 1 - start;
-        if (hostlen == 0 || hostlen > 255)
-            continue;
-        if (start == 0 || d[start - 1] != hostlen)
-            continue; /* missing length prefix: not a hostname field */
-        url = malloc(8 + hostlen + sizeof suffix);
-        if (!url)
-            return NULL;
-        memcpy(url, "https://", 8);
-        off = 8;
-        memcpy(url + off, d + start, hostlen);
-        off += hostlen;
-        memcpy(url + off, suffix, sizeof suffix - 1);
-        off += sizeof suffix - 1;
-        url[off] = 0;
-        return url;
-    }
-    return NULL;
-}
-
-static void add_servers_for_name(char *md, const char *name)
-{
-    char header[300];
-    char *sec, *end, *s;
-    size_t secend;
-
-    snprintf(header, sizeof header, "\n## %s\n", name);
-    sec = strstr(md, header);
-    if (!sec) {
-        fprintf(stderr, "upstream '%s' not found in resolver cache\n", name);
         return;
-    }
-    sec += strlen(header);
-    end = strstr(sec, "\n## ");
-    secend = end ? (size_t)(end - md) : strlen(md);
-    s = sec;
-    while (s < md + secend) {
-        char *st = strstr(s, "sdns://");
-        char *e, tmp[4096];
-        unsigned char dec[3072];
-        size_t slen, dlen;
-        char *url;
+    while (fgets(line, sizeof line, f)) {
+        char *p = trim(line), *eq, *key, *val;
 
-        if (!st || st >= md + secend)
-            break;
-        st += 7;
-        e = st;
-        while (e < md + secend && *e != '\n' && *e != '\r' &&
-               *e != ' ' && *e != '\t')
-            e++;
-        slen = (size_t)(e - st);
-        if (slen > 0 && slen < sizeof tmp) {
-            memcpy(tmp, st, slen);
-            tmp[slen] = 0;
-            dlen = b64decode(tmp, dec, sizeof dec);
-            url = doh_url_from_stamp(dec, dlen);
-            if (url) {
-                add_server(url);
-                free(url);
+        if (!*p || *p == '#' || *p == ';' || *p == '[')
+            continue;
+        eq = strchr(p, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        key = trim(p);
+        val = trim(eq + 1);
+        if (!strcmp(key, "listen")) {
+            snprintf(config_listen, sizeof config_listen, "%s", val);
+        } else if (!strcmp(key, "servers")) {
+            char *u = val, *save2 = NULL, *tok;
+
+            for (tok = strtok_r(u, ",", &save2); tok;
+                 tok = strtok_r(NULL, ",", &save2)) {
+                char *t = trim(tok);
+
+                if (*t)
+                    add_server_entry(t);
             }
         }
-        s = e;
-    }
-}
-
-static void servers_from_toml(void)
-{
-    size_t tlen, mdlen;
-    char *toml = read_file(TOML_FILE, &tlen);
-    char *p, *lb, *rb, *md;
-
-    (void)tlen;
-    if (!toml)
-        return;
-    p = strstr(toml, "\nserver_names");
-    if (!p) {
-        free(toml);
-        return;
-    }
-    lb = strchr(p, '[');
-    rb = lb ? strchr(lb, ']') : NULL;
-    if (!rb) {
-        free(toml);
-        return;
-    }
-    md = read_file(RESOLVERS_CACHE, &mdlen);
-    if (!md) {
-        free(toml);
-        return;
-    }
-    (void)mdlen;
-    {
-        char *q = lb + 1;
-
-        while (q < rb) {
-            char *e;
-
-            if (*q != '\'') {
-                q++;
-                continue;
-            }
-            e = strchr(q + 1, '\'');
-            if (!e || e > rb)
-                break;
-            *e = 0;
-            add_servers_for_name(md, q + 1);
-            q = e + 1;
-        }
-    }
-    free(md);
-    free(toml);
-}
-
-static int load_servers_file(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    char line[512];
-
-    if (!f)
-        return 0;
-    while (nservers < MAX_SERVERS && fgets(line, sizeof line, f)) {
-        char *p = line, *e;
-
-        while (*p == ' ' || *p == '\t')
-            p++;
-        e = p + strlen(p);
-        while (e > p && (e[-1] == '\n' || e[-1] == '\r' ||
-                         e[-1] == ' ' || e[-1] == '\t'))
-            *--e = 0;
-        if (*p && *p != '#')
-            add_server(p);
     }
     fclose(f);
-    return nservers > 0;
-}
-
-static void load_servers(void)
-{
-    size_t i;
-
-    if (load_servers_file(SERVERS_FILE)) {
-        fprintf(stderr, "using %d upstreams from %s\n", nservers, SERVERS_FILE);
-        return;
-    }
-    servers_from_toml();
-    if (nservers) {
-        fprintf(stderr, "using %d upstreams derived from %s\n", nservers,
-                TOML_FILE);
-        return;
-    }
-    for (i = 0; i < sizeof builtin_servers / sizeof *builtin_servers; i++)
-        add_server(builtin_servers[i]);
-    fprintf(stderr, "using %d built-in upstreams\n", nservers);
 }
 
 /* ---------- request handling ---------- */
@@ -382,9 +242,33 @@ static int write_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
+static CURL *acquire_easy(void)
+{
+    if (easy_pool_n)
+        return easy_pool[--easy_pool_n];
+    return curl_easy_init();
+}
+
+static void release_easy(CURL *easy)
+{
+    if (!easy)
+        return;
+    curl_easy_setopt(easy, CURLOPT_URL, "");
+    curl_easy_setopt(easy, CURLOPT_POST, 0L);
+    curl_easy_setopt(easy, CURLOPT_POSTFIELDS, NULL);
+    curl_easy_setopt(easy, CURLOPT_HTTPHEADER, NULL);
+    curl_easy_setopt(easy, CURLOPT_RESOLVE, NULL);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, NULL);
+    curl_easy_setopt(easy, CURLOPT_PRIVATE, NULL);
+    if (easy_pool_n < MAX_EASY)
+        easy_pool[easy_pool_n++] = easy;
+    else
+        curl_easy_cleanup(easy);
+}
+
 static void submit_request(struct request *r)
 {
-    r->easy = curl_easy_init();
+    r->easy = acquire_easy();
     r->headers = curl_slist_append(NULL, "Content-Type: application/dns-message");
     curl_easy_setopt(r->easy, CURLOPT_URL, servers[r->server]);
     curl_easy_setopt(r->easy, CURLOPT_POST, 1L);
@@ -396,13 +280,34 @@ static void submit_request(struct request *r)
     curl_easy_setopt(r->easy, CURLOPT_TIMEOUT_MS, 5000L);
     curl_easy_setopt(r->easy, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
     curl_easy_setopt(r->easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(r->easy, CURLOPT_PIPEWAIT, 1L);
+    curl_easy_setopt(r->easy, CURLOPT_FRESH_CONNECT, r->fresh ? 1L : 0L);
     curl_easy_setopt(r->easy, CURLOPT_PRIVATE, r);
+    if (server_ips[r->server]) {
+        const char *url = servers[r->server];
+        const char *host = strstr(url, "://");
+        const char *slash;
+        char hbuf[256], rbuf[512];
+        size_t hostlen;
+
+        host = host ? host + 3 : url;
+        slash = strchr(host, '/');
+        hostlen = slash ? (size_t)(slash - host) : strlen(host);
+        if (hostlen >= sizeof hbuf)
+            hostlen = sizeof hbuf - 1;
+        memcpy(hbuf, host, hostlen);
+        hbuf[hostlen] = 0;
+        snprintf(rbuf, sizeof rbuf, "%s:443:%s", hbuf,
+                 server_ips[r->server]);
+        r->resolve = curl_slist_append(NULL, rbuf);
+        curl_easy_setopt(r->easy, CURLOPT_RESOLVE, r->resolve);
+    }
     curl_multi_add_handle(multi, r->easy);
 }
 
 static struct request *new_request(int is_tcp, const unsigned char *q,
                                    size_t qlen, const struct sockaddr_storage *addr,
-                                   socklen_t alen, struct conn *c)
+                                   socklen_t alen, struct conn *c, const char *key)
 {
     struct request *r = calloc(1, sizeof *r);
 
@@ -410,10 +315,12 @@ static struct request *new_request(int is_tcp, const unsigned char *q,
         return NULL;
     r->is_tcp = is_tcp;
     r->conn = c;
+    r->key = key ? strdup(key) : NULL;
     r->query = malloc(qlen);
     r->rcap = 4096;
     r->resp = malloc(r->rcap);
     if (!r->query || !r->resp) {
+        free(r->key);
         free(r->query);
         free(r->resp);
         free(r);
@@ -441,10 +348,14 @@ static void cleanup_request(struct request *r)
         *pp = r->next;
     if (r->easy) {
         curl_multi_remove_handle(multi, r->easy);
-        curl_easy_cleanup(r->easy);
+        release_easy(r->easy);
+        r->easy = NULL;
     }
     if (r->headers)
         curl_slist_free_all(r->headers);
+    if (r->resolve)
+        curl_slist_free_all(r->resolve);
+    free(r->key);
     free(r->query);
     free(r->resp);
     free(r);
@@ -492,19 +403,186 @@ static void close_conn(struct conn *c)
     }
 }
 
+/* ---------- response cache: positive entries live for the process ---------- */
+
+static int query_key(const unsigned char *q, size_t qlen, char *key, size_t keysize)
+{
+    size_t pos = 12, nlen = 0, i;
+    char name[256];
+
+    if (qlen < 12)
+        return -1;
+    while (pos < qlen) {
+        unsigned int l = q[pos];
+
+        if (l == 0) {
+            pos++;
+            break;
+        }
+        if (l & 0xC0 || pos + 1 + l > qlen)
+            return -1;
+        if (nlen + l + 1 >= sizeof name)
+            return -1;
+        for (i = 0; i < l; i++) {
+            unsigned char c = q[pos + 1 + i];
+
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+            name[nlen++] = (char)c;
+        }
+        name[nlen++] = '.';
+        pos += 1 + l;
+    }
+    name[nlen] = 0;
+    if (pos + 4 > qlen)
+        return -1;
+    snprintf(key, keysize, "%s|%u|%u", name,
+             (unsigned int)(q[pos] << 8 | q[pos + 1]),
+             (unsigned int)(q[pos + 2] << 8 | q[pos + 3]));
+    return 0;
+}
+
+static size_t cache_lookup(const char *key, unsigned int qid, unsigned char *out,
+                           size_t outcap)
+{
+    struct cache_ent **pp = &cache_head;
+    time_t now = time(NULL);
+
+    while (*pp) {
+        struct cache_ent *e = *pp;
+
+        if (e->expires && now >= e->expires) {
+            *pp = e->next;
+            free(e->key);
+            free(e->resp);
+            free(e);
+            continue;
+        }
+        if (!strcmp(e->key, key) && e->len <= outcap) {
+            memcpy(out, e->resp, e->len);
+            out[0] = (unsigned char)(qid >> 8);
+            out[1] = (unsigned char)qid;
+            cache_hits++;
+            return e->len;
+        }
+        pp = &e->next;
+    }
+    return 0;
+}
+
+static void cache_store(const char *key, const unsigned char *resp, size_t len)
+{
+    struct cache_ent *e;
+    unsigned char *copy;
+    unsigned int rcode, answers;
+    int negative, is_new = 0;
+
+    if (len < 12)
+        return;
+    rcode = resp[3] & 0xF;
+    answers = (unsigned int)((resp[6] << 8) | resp[7]);
+    if (rcode != 0 && rcode != 3)
+        return;
+    negative = rcode == 3 || answers == 0;
+    for (e = cache_head; e; e = e->next)
+        if (!strcmp(e->key, key))
+            break;
+    if (e && negative && e->expires == 0)
+        return; /* do not replace a positive entry with a negative one */
+    copy = malloc(len);
+    if (!copy)
+        return;
+    memcpy(copy, resp, len);
+    if (!e) {
+        e = calloc(1, sizeof *e);
+        if (!e) {
+            free(copy);
+            return;
+        }
+        e->key = strdup(key);
+        if (!e->key) {
+            free(copy);
+            free(e);
+            return;
+        }
+        is_new = 1;
+    }
+    free(e->resp);
+    e->resp = copy;
+    e->len = len;
+    e->expires = negative ? time(NULL) + NEGATIVE_CACHE_TTL : 0;
+    if (is_new) {
+        e->next = cache_head;
+        cache_head = e;
+    }
+}
+
+static void cache_free_all(void)
+{
+    unsigned long n = 0;
+
+    while (cache_head) {
+        struct cache_ent *e = cache_head;
+
+        cache_head = e->next;
+        free(e->key);
+        free(e->resp);
+        free(e);
+        n++;
+    }
+    fprintf(stderr, "cache: %lu entries, %lu hits\n", n, cache_hits);
+}
+
+static void conn_consume(struct conn *c)
+{
+    if (c->inlen >= 2) {
+        size_t qlen = ((size_t)c->inbuf[0] << 8) | c->inbuf[1];
+        size_t used = 2 + qlen;
+
+        if (c->inlen >= used) {
+            memmove(c->inbuf, c->inbuf + used, c->inlen - used);
+            c->inlen -= used;
+        } else {
+            c->inlen = 0;
+        }
+    } else {
+        c->inlen = 0;
+    }
+}
+
 static void conn_parse(struct conn *c);
 
-static void finish_request(struct request *r, int ok)
+static void reset_upstream(struct request *r)
 {
-    if (!ok && r->server + 1 < nservers) {
-        /* try the next upstream */
-        r->server++;
-        r->rlen = 0;
+    if (r->easy) {
         curl_multi_remove_handle(multi, r->easy);
-        curl_easy_cleanup(r->easy);
+        release_easy(r->easy);
         r->easy = NULL;
+    }
+    if (r->headers) {
         curl_slist_free_all(r->headers);
         r->headers = NULL;
+    }
+    if (r->resolve) {
+        curl_slist_free_all(r->resolve);
+        r->resolve = NULL;
+    }
+    r->rlen = 0;
+}
+
+static void finish_request(struct request *r, int ok, CURLcode result)
+{
+    if (!ok && !r->fresh &&
+        (result == CURLE_HTTP2 || result == CURLE_HTTP2_STREAM)) {
+        r->fresh = 1;
+        reset_upstream(r);
+        submit_request(r);
+        return;
+    }
+    if (!ok && r->server + 1 < nservers) {
+        r->server++;
+        r->fresh = 1;
+        reset_upstream(r);
         submit_request(r);
         return;
     }
@@ -526,26 +604,15 @@ static void finish_request(struct request *r, int ok)
                        (struct sockaddr *)&r->addr, r->addrlen);
         }
     }
+    if (ok && r->key)
+        cache_store(r->key, r->resp, r->rlen);
     if (r->is_tcp) {
         struct conn *c = r->conn;
 
         c->busy = 0;
         c->req = NULL;
         if (c->used) {
-            /* drop the consumed query, then parse any pipelined next one */
-            if (c->inlen >= 2) {
-                size_t qlen = ((size_t)c->inbuf[0] << 8) | c->inbuf[1];
-                size_t used = 2 + qlen;
-
-                if (c->inlen >= used) {
-                    memmove(c->inbuf, c->inbuf + used, c->inlen - used);
-                    c->inlen -= used;
-                } else {
-                    c->inlen = 0;
-                }
-            } else {
-                c->inlen = 0;
-            }
+            conn_consume(c);
             conn_parse(c);
         } else {
             free(c->inbuf);
@@ -574,13 +641,14 @@ static void read_completions(void)
             fprintf(stderr, "upstream %s failed: %s (http %ld)\n",
                     servers[r->server], curl_easy_strerror(msg->data.result),
                     code);
-        finish_request(r, ok);
+        finish_request(r, ok, msg->data.result);
     }
 }
 
 static void conn_parse(struct conn *c)
 {
     size_t qlen;
+    char key[300];
 
     if (c->busy || c->fd < 0 || c->inlen < 2)
         return;
@@ -591,7 +659,19 @@ static void conn_parse(struct conn *c)
     }
     if (c->inlen < 2 + qlen)
         return; /* wait for the rest */
-    if (!new_request(1, c->inbuf + 2, qlen, NULL, 0, c)) {
+    if (query_key(c->inbuf + 2, qlen, key, sizeof key) == 0) {
+        unsigned int qid = ((unsigned int)c->inbuf[2] << 8) | c->inbuf[3];
+        unsigned char out[MAX_DNS];
+        size_t olen = cache_lookup(key, qid, out, sizeof out);
+
+        if (olen) {
+            send_tcp(c, out, olen);
+            conn_consume(c);
+            conn_parse(c);
+            return;
+        }
+    }
+    if (!new_request(1, c->inbuf + 2, qlen, NULL, 0, c, key)) {
         close_conn(c);
         return;
     }
@@ -600,15 +680,25 @@ static void conn_parse(struct conn *c)
 
 static void handle_udp(void)
 {
-    unsigned char buf[MAX_DNS];
+    unsigned char buf[MAX_DNS], out[MAX_DNS];
     struct sockaddr_storage cli;
     socklen_t alen = sizeof cli;
     ssize_t n = recvfrom(udp_fd, buf, sizeof buf, 0,
                          (struct sockaddr *)&cli, &alen);
+    char key[300];
 
     if (n < 12)
         return;
-    if (!new_request(0, buf, (size_t)n, &cli, alen, NULL))
+    if (query_key(buf, (size_t)n, key, sizeof key) == 0) {
+        unsigned int qid = ((unsigned int)buf[0] << 8) | buf[1];
+        size_t olen = cache_lookup(key, qid, out, sizeof out);
+
+        if (olen) {
+            sendto(udp_fd, out, olen, 0, (struct sockaddr *)&cli, alen);
+            return;
+        }
+    }
+    if (!new_request(0, buf, (size_t)n, &cli, alen, NULL, key))
         fprintf(stderr, "out of memory\n");
 }
 
@@ -711,62 +801,110 @@ static int make_tcp_listener(int port, const char *bind_addr)
 
 int main(int argc, char **argv)
 {
-    int port = argc > 1 ? atoi(argv[1]) : 53;
-    const char *bind_addr = argc > 2 ? argv[2] : "0.0.0.0";
+    int port = 53;
+    const char *bind_addr = "0.0.0.0";
     int i;
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    load_servers();
+    parse_config();
+    if (nservers == 0) {
+        size_t d;
+
+        for (d = 0; d < sizeof default_servers / sizeof *default_servers; d++)
+            add_server_entry(default_servers[d]);
+        if (nservers)
+            fprintf(stderr, "using built-in default servers\n");
+    }
+    if (nservers == 0) {
+        fprintf(stderr, "no servers configured in %s\n", CONFIG_FILE);
+        return 1;
+    }
+    if (config_listen[0]) {
+        char *colon = strrchr(config_listen, ':');
+
+        if (colon) {
+            *colon = 0;
+            port = atoi(colon + 1);
+            bind_addr = config_listen;
+        }
+    }
+    if (argc > 1)
+        port = atoi(argv[1]);
+    if (argc > 2)
+        bind_addr = argv[2];
+    fprintf(stderr, "using %d servers\n", nservers);
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
         fprintf(stderr, "curl_global_init failed\n");
         return 1;
     }
     multi = curl_multi_init();
+    curl_multi_setopt(multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
     udp_fd = make_udp(port, bind_addr);
     listen_fd = make_tcp_listener(port, bind_addr);
-    fprintf(stderr, "doh-resolver listening on %s:%d (%d upstreams)\n",
+    fprintf(stderr, "doh-resolver listening on %s:%d (%d servers)\n",
             bind_addr, port, nservers);
 
     while (!stop) {
-        struct curl_waitfd extra[2 + MAX_CONN];
+        struct pollfd pfds[2 + MAX_CONN + 256];
         struct conn *cmap[2 + MAX_CONN];
-        int n = 0, numfds = 0, still = 0;
+        fd_set rfds, wfds, efds;
+        int n = 0, my_n, maxfd = -1, still = 0, fd;
 
         memset(cmap, 0, sizeof cmap);
-        extra[n].fd = udp_fd;
-        extra[n].events = POLLIN;
-        extra[n].revents = 0;
+        pfds[n].fd = udp_fd;
+        pfds[n].events = POLLIN;
+        pfds[n].revents = 0;
         n++;
-        extra[n].fd = listen_fd;
-        extra[n].events = POLLIN;
-        extra[n].revents = 0;
+        pfds[n].fd = listen_fd;
+        pfds[n].events = POLLIN;
+        pfds[n].revents = 0;
         n++;
         for (i = 0; i < MAX_CONN; i++) {
             if (conns[i] && !conns[i]->busy && conns[i]->fd >= 0) {
-                extra[n].fd = conns[i]->fd;
-                extra[n].events = POLLIN;
-                extra[n].revents = 0;
+                pfds[n].fd = conns[i]->fd;
+                pfds[n].events = POLLIN;
+                pfds[n].revents = 0;
                 cmap[n] = conns[i];
                 n++;
             }
         }
-        curl_multi_poll(multi, extra, (unsigned int)n, 1000, &numfds);
-        if (extra[0].revents & POLLIN)
+        my_n = n;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        curl_multi_fdset(multi, &rfds, &wfds, &efds, &maxfd);
+        for (fd = 0; fd <= maxfd && n < (int)(sizeof pfds / sizeof *pfds);
+             fd++) {
+            short ev = 0;
+
+            if (FD_ISSET(fd, &rfds))
+                ev |= POLLIN;
+            if (FD_ISSET(fd, &wfds))
+                ev |= POLLOUT;
+            if (ev) {
+                pfds[n].fd = fd;
+                pfds[n].events = ev;
+                pfds[n].revents = 0;
+                n++;
+            }
+        }
+        poll(pfds, (nfds_t)n, 1000);
+        if (pfds[0].revents & POLLIN)
             handle_udp();
-        if (extra[1].revents & POLLIN)
+        if (pfds[1].revents & POLLIN)
             handle_accept();
-        for (i = 2; i < n; i++) {
+        for (i = 2; i < my_n; i++) {
             struct conn *c = cmap[i];
 
             if (!c || c->fd < 0)
                 continue;
-            if (extra[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 close_conn(c);
                 continue;
             }
-            if (extra[i].revents & POLLIN)
+            if (pfds[i].revents & POLLIN)
                 handle_conn_read(c);
         }
         curl_multi_perform(multi, &still);
@@ -774,6 +912,7 @@ int main(int argc, char **argv)
     }
     while (requests)
         cleanup_request(requests);
+    cache_free_all();
     for (i = 0; i < MAX_CONN; i++) {
         struct conn *c = conns[i];
 
@@ -785,12 +924,16 @@ int main(int argc, char **argv)
             conns[i] = NULL;
         }
     }
-    for (i = 0; i < nservers; i++)
+    for (i = 0; i < nservers; i++) {
         free(servers[i]);
+        free(server_ips[i]);
+    }
     if (udp_fd >= 0)
         close(udp_fd);
     if (listen_fd >= 0)
         close(listen_fd);
+    while (easy_pool_n)
+        curl_easy_cleanup(easy_pool[--easy_pool_n]);
     curl_multi_cleanup(multi);
     curl_global_cleanup();
     return 0;
